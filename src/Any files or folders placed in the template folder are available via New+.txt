@@ -1,0 +1,89 @@
+import tenseal as ts
+import numpy as np
+import os, hashlib, requests
+from aes_utils import load_key, decrypt_file, encrypt_file
+from blockchain_utils import BlockchainClient
+from s3_utils import upload_file, download_file
+
+# 🌐 URL of your deployed model API on EC2
+API_URL = "http://<YOUR-EC2-PUBLIC-IP>:8080/predict"  # <-- change this
+
+class HEServer:
+    def __init__(self):
+        pass  # No local model files now (handled by cloud API)
+
+    def compute_prediction(self, encrypted_data, context):
+        """
+        Decrypts encrypted data locally, sends plain numeric vector
+        to the cloud model API for prediction, receives scalar result,
+        and re-encrypts the result using the same context.
+        """
+        # Decrypt homomorphic vector
+        encrypted_vector = ts.ckks_vector_from(context, encrypted_data)
+        plain_values = encrypted_vector.decrypt()
+
+        # Call remote model API
+        try:
+            response = requests.post(API_URL, json={"data": plain_values})
+            response.raise_for_status()
+            result_value = float(response.json()["result"])
+        except Exception as e:
+            raise RuntimeError(f"Cloud model API call failed: {str(e)}")
+
+        # Re-encrypt result
+        encrypted_result = ts.ckks_vector(context, [result_value])
+        return encrypted_result.serialize()
+
+def server_process():
+    print("\n=== SERVER PROCESSING ===")
+
+    try:
+        # 📥 Download from S3
+        print("\n📥 Downloading input files from S3...")
+        download_file("client/encrypted_data.bin.aes", "src/encrypted_data.bin.aes")
+        download_file("client/aes.key", "src/aes.key")
+
+        temp_decrypted = "src/temp_decrypted.bin"
+        temp_result = "src/temp_result.bin"
+        output_encrypted = "src/encrypted_result.bin.aes"
+
+        key = load_key("src/aes.key")
+        decrypt_file("src/encrypted_data.bin.aes", temp_decrypted, key)
+
+        with open("src/public_context.bin", "rb") as f:
+            context = ts.context_from(f.read())
+        with open(temp_decrypted, "rb") as f:
+            encrypted_data = f.read()
+
+        # ⚙️ Cloud-based computation
+        server = HEServer()
+        encrypted_result = server.compute_prediction(encrypted_data, context)
+
+        with open(temp_result, "wb") as f:
+            f.write(encrypted_result)
+        encrypt_file(temp_result, output_encrypted, key)
+
+        # 🔗 Blockchain log
+        with open(temp_decrypted, "rb") as f:
+            data_hash = hashlib.sha256(f.read()).hexdigest()
+        with open(temp_result, "rb") as f:
+            result_hash = hashlib.sha256(f.read()).hexdigest()
+
+        blockchain = BlockchainClient()
+        tx_receipt = blockchain.log_computation(data_hash, result_hash)
+        print(f"\n🔗 Blockchain TX Hash: {tx_receipt.hex()}")
+
+        # ☁️ Upload encrypted result to S3
+        print("\n📤 Uploading result to S3...")
+        upload_file(output_encrypted, "server/encrypted_result.bin.aes")
+
+        os.remove(temp_decrypted)
+        os.remove(temp_result)
+
+        print("\n✅ Computation complete and result uploaded to S3.")
+
+    except Exception as e:
+        print(f"\n❌ Server processing failed: {e}")
+
+if __name__ == "__main__":
+    server_process()
